@@ -243,6 +243,21 @@ impl PolicyEngine {
         }
     }
 
+    pub fn record_spend(&mut self, amount_lamports: u64) -> Result<(), PolicyBlockReason> {
+        self.reset_if_new_day();
+        match self.daily_spent_lamports.checked_add(amount_lamports) {
+            Some(total) if total <= self.config.max_daily_lamports => {
+                self.daily_spent_lamports = total;
+                Ok(())
+            }
+            _ => Err(PolicyBlockReason::ExceedsDailyLimit {
+                spent_lamports: self.daily_spent_lamports,
+                requested_lamports: amount_lamports,
+                max_daily_lamports: self.config.max_daily_lamports,
+            }),
+        }
+    }
+
     pub fn evaluate_and_record(&mut self, intent: &Intent) -> PolicyDecision {
         self.reset_if_new_day();
         let decision = self.evaluate(intent);
@@ -274,8 +289,8 @@ mod tests {
     fn default_engine() -> PolicyEngine {
         let config = PolicyConfig {
             network: "devnet".to_string(),
-            max_tx_lamports: 10_000_000,    // 0.01 SOL
-            max_daily_lamports: 50_000_000, // 0.05 SOL
+            max_tx_lamports: 10_000_000,
+            max_daily_lamports: 50_000_000,
             allowed_programs: vec![SYSTEM_PROGRAM_ID.to_string()],
             allowed_recipients: vec![ALLOWED_RECIPIENT.to_string()],
         };

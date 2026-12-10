@@ -67,6 +67,7 @@ pub trait SolanaRpc: Send + Sync {
         &self,
         tx_base64: &str,
     ) -> BoxFuture<'_, Result<SimulationOutcome, SimulationError>>;
+    fn send_transaction(&self, signed_tx_base64: &str) -> BoxFuture<'_, Result<String, SimulationError>>;
 }
 
 pub struct DevnetRpcClient {
@@ -233,6 +234,34 @@ impl SolanaRpc for DevnetRpcClient {
             })
         })
     }
+
+    fn send_transaction(
+        &self,
+        signed_tx_base64: &str,
+    ) -> BoxFuture<'_, Result<String, SimulationError>> {
+        let signed_tx_base64 = signed_tx_base64.to_string();
+        Box::pin(async move {
+            let result = self
+                .rpc_call(
+                    "sendTransaction",
+                    json!([
+                        signed_tx_base64,
+                        {
+                            "encoding": "base64",
+                            "preflightCommitment": "confirmed"
+                        }
+                    ]),
+                )
+                .await?;
+            result
+                .as_str()
+                .map(ToString::to_string)
+                .ok_or_else(|| SimulationError::RpcError {
+                    method: "sendTransaction".to_string(),
+                    detail: "assinatura da transacao ausente na resposta RPC".to_string(),
+                })
+        })
+    }
 }
 
 fn decode_32_bytes(field: &str, encoded: &str) -> Result<[u8; 32], SimulationError> {
@@ -262,32 +291,30 @@ pub fn build_transfer_message(
     let system_program_bytes = [0u8; 32];
 
     let mut msg = Vec::with_capacity(160);
-    // Header: 1 assinatura obrigatoria (from), 0 contas readonly assinadas, 1 readonly nao assinada (System Program)
     msg.extend_from_slice(&[1, 0, 1]);
 
     if from_bytes == to_bytes {
-        msg.push(2); // compact-u16: 2 chaves
+        msg.push(2);
         msg.extend_from_slice(&from_bytes);
         msg.extend_from_slice(&system_program_bytes);
         msg.extend_from_slice(&blockhash_bytes);
-        msg.push(1); // 1 instrucao
-        msg.push(1); // program_id_index = System Program
-        msg.push(2); // 2 indices de conta
+        msg.push(1);
+        msg.push(1);
+        msg.push(2);
         msg.extend_from_slice(&[0, 0]);
     } else {
-        msg.push(3); // compact-u16: 3 chaves
+        msg.push(3);
         msg.extend_from_slice(&from_bytes);
         msg.extend_from_slice(&to_bytes);
         msg.extend_from_slice(&system_program_bytes);
         msg.extend_from_slice(&blockhash_bytes);
-        msg.push(1); // 1 instrucao
-        msg.push(2); // program_id_index = System Program
-        msg.push(2); // 2 indices de conta
+        msg.push(1);
+        msg.push(2);
+        msg.push(2);
         msg.extend_from_slice(&[0, 1]);
     }
 
-    // SystemInstruction::Transfer = discriminante 2 (u32 LE) + lamports (u64 LE)
-    msg.push(12); // tamanho dos dados da instrucao
+    msg.push(12);
     msg.extend_from_slice(&2u32.to_le_bytes());
     msg.extend_from_slice(&amount_lamports.to_le_bytes());
 
@@ -296,8 +323,8 @@ pub fn build_transfer_message(
 
 pub fn build_unsigned_transaction(message_bytes: &[u8]) -> Vec<u8> {
     let mut tx = Vec::with_capacity(1 + 64 + message_bytes.len());
-    tx.push(1); // compact-u16: 1 slot de assinatura
-    tx.extend_from_slice(&[0u8; 64]); // assinatura zerada (nao assinada)
+    tx.push(1);
+    tx.extend_from_slice(&[0u8; 64]);
     tx.extend_from_slice(message_bytes);
     tx
 }
@@ -383,6 +410,7 @@ pub mod test_support {
         pub blockhash: String,
         pub fee: u64,
         pub sim_err: Option<String>,
+        pub send_signature: String,
     }
 
     impl Default for MockRpcClient {
@@ -393,6 +421,8 @@ pub mod test_support {
                 blockhash: "11111111111111111111111111111111".to_string(),
                 fee: 5_000,
                 sim_err: None,
+                send_signature: "MockDevnetSig1111111111111111111111111111111111111111111111"
+                    .to_string(),
             }
         }
     }
@@ -433,6 +463,14 @@ pub mod test_support {
                     units_consumed: Some(150),
                 })
             })
+        }
+
+        fn send_transaction(
+            &self,
+            _signed_tx_base64: &str,
+        ) -> BoxFuture<'_, Result<String, SimulationError>> {
+            let sig = self.send_signature.clone();
+            Box::pin(async move { Ok(sig) })
         }
     }
 }

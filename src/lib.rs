@@ -6,7 +6,10 @@ pub mod simulate;
 
 use crate::intent::Intent;
 use crate::policy::{PolicyDecision, PolicyEngine};
-use crate::receipt::{ApprovalError, ApprovalRecord, Receipt, ReceiptStore};
+use crate::receipt::{
+    ApprovalError, ApprovalRecord, Receipt, ReceiptStore, current_unix_timestamp,
+};
+use crate::signer::DevnetSigner;
 use crate::simulate::{SolanaRpc, simulate_transfer};
 use axum::{
     Json, Router,
@@ -24,15 +27,22 @@ pub struct AppState {
     pub rpc: Arc<dyn SolanaRpc>,
     pub sender_pubkey: String,
     pub receipts: Arc<Mutex<ReceiptStore>>,
+    pub signer: Option<Arc<DevnetSigner>>,
 }
 
 impl AppState {
-    pub fn new(policy: PolicyEngine, rpc: Arc<dyn SolanaRpc>, sender_pubkey: String) -> Self {
+    pub fn new(
+        policy: PolicyEngine,
+        rpc: Arc<dyn SolanaRpc>,
+        sender_pubkey: String,
+        signer: Option<Arc<DevnetSigner>>,
+    ) -> Self {
         Self {
             policy: Arc::new(Mutex::new(policy)),
             rpc,
             sender_pubkey,
             receipts: Arc::new(Mutex::new(ReceiptStore::new())),
+            signer,
         }
     }
 }
@@ -64,6 +74,12 @@ pub enum ApproveResponse {
     Approved {
         approval: ApprovalRecord,
         receipt: Receipt,
+    },
+    Executed {
+        approval: ApprovalRecord,
+        receipt: Receipt,
+        signature: String,
+        explorer_url: String,
     },
     Rejected {
         error: String,
@@ -170,28 +186,83 @@ async fn approve_receipt(
         }
     };
 
-    let mut store = state.receipts.lock().expect("receipts mutex poisoned");
-    match store.approve(&req.receipt_id, &req.approved_by) {
-        Ok((approval, receipt)) => (
+    let (approval, receipt) = {
+        let mut store = state.receipts.lock().expect("receipts mutex poisoned");
+        match store.approve(&req.receipt_id, &req.approved_by) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let status = match err {
+                    ApprovalError::InvalidApprover => StatusCode::BAD_REQUEST,
+                    ApprovalError::NotFound { .. } => StatusCode::NOT_FOUND,
+                    ApprovalError::Expired { .. } => StatusCode::GONE,
+                    ApprovalError::AlreadyUsed { .. }
+                    | ApprovalError::NotApproved { .. }
+                    | ApprovalError::TamperedReceipt { .. } => StatusCode::CONFLICT,
+                };
+                return (
+                    status,
+                    Json(ApproveResponse::Rejected {
+                        error: err.to_string(),
+                    }),
+                );
+            }
+        }
+    };
+
+    {
+        let mut engine = state.policy.lock().expect("policy mutex poisoned");
+        if let Err(reason) = engine.record_spend(receipt.amount_lamports) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ApproveResponse::Rejected {
+                    error: reason.to_string(),
+                }),
+            );
+        }
+    }
+
+    let Some(signer) = state.signer.as_ref() else {
+        return (
             StatusCode::OK,
             Json(ApproveResponse::Approved { approval, receipt }),
-        ),
-        Err(err) => {
-            let status = match err {
-                ApprovalError::InvalidApprover => StatusCode::BAD_REQUEST,
-                ApprovalError::NotFound { .. } => StatusCode::NOT_FOUND,
-                ApprovalError::Expired { .. } => StatusCode::GONE,
-                ApprovalError::AlreadyUsed { .. }
-                | ApprovalError::NotApproved { .. }
-                | ApprovalError::TamperedReceipt { .. } => StatusCode::CONFLICT,
-            };
+        );
+    };
+
+    match signer
+        .sign_and_send(state.rpc.as_ref(), &receipt, &approval)
+        .await
+    {
+        Ok(sent) => {
+            let mut store = state.receipts.lock().expect("receipts mutex poisoned");
+            if let Err(err) = store.mark_executed_at(
+                &receipt.receipt_id,
+                sent.signature.clone(),
+                &approval.approved_by,
+                current_unix_timestamp(),
+            ) {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(ApproveResponse::Rejected {
+                        error: err.to_string(),
+                    }),
+                );
+            }
             (
-                status,
-                Json(ApproveResponse::Rejected {
-                    error: err.to_string(),
+                StatusCode::OK,
+                Json(ApproveResponse::Executed {
+                    approval,
+                    receipt,
+                    signature: sent.signature,
+                    explorer_url: sent.explorer_url,
                 }),
             )
         }
+        Err(err) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(ApproveResponse::Rejected {
+                error: err.to_string(),
+            }),
+        ),
     }
 }
 
@@ -200,20 +271,34 @@ mod tests {
     use super::*;
     use crate::intent::SYSTEM_PROGRAM_ID;
     use crate::policy::PolicyConfig;
-    use crate::receipt::{ReceiptDraft, current_unix_timestamp};
+    use crate::receipt::ReceiptDraft;
     use crate::simulate::test_support::MockRpcClient;
     use axum::{
         body::Body,
         http::{Request, header},
     };
+    use ed25519_dalek::SigningKey;
     use http_body_util::BodyExt;
     use serde_json::Value;
     use tower::ServiceExt;
 
-    const SENDER_PUBKEY: &str = "BG4z7PWwVFuHb46DdvDW1raihiYJYQpoC3RixRGTB3FY";
     const ALLOWED_RECIPIENT: &str = "7aSDp11gPbCCew7yMSQKuBLr6pcKfgwRPtp2QgAE89f3";
 
-    fn test_state_with_rpc(rpc: Arc<dyn SolanaRpc>) -> AppState {
+    fn test_signer() -> Arc<DevnetSigner> {
+        let secret = [9u8; 32];
+        let signing_key = SigningKey::from_bytes(&secret);
+        let mut keypair = [0u8; 64];
+        keypair[0..32].copy_from_slice(&secret);
+        keypair[32..64].copy_from_slice(&signing_key.verifying_key().to_bytes());
+        Arc::new(DevnetSigner::from_keypair_bytes(&keypair).expect("valid test signer"))
+    }
+
+    fn test_state_with_rpc(rpc: Arc<dyn SolanaRpc>, with_signer: bool) -> AppState {
+        let signer = if with_signer { Some(test_signer()) } else { None };
+        let sender_pubkey = signer
+            .as_ref()
+            .map(|s| s.pubkey_base58().to_string())
+            .unwrap_or_else(|| "BG4z7PWwVFuHb46DdvDW1raihiYJYQpoC3RixRGTB3FY".to_string());
         let config = PolicyConfig {
             network: "devnet".to_string(),
             max_tx_lamports: 10_000_000,
@@ -221,11 +306,11 @@ mod tests {
             allowed_programs: vec![SYSTEM_PROGRAM_ID.to_string()],
             allowed_recipients: vec![ALLOWED_RECIPIENT.to_string()],
         };
-        AppState::new(PolicyEngine::new(config), rpc, SENDER_PUBKEY.to_string())
+        AppState::new(PolicyEngine::new(config), rpc, sender_pubkey, signer)
     }
 
     fn test_app_with_rpc(rpc: Arc<dyn SolanaRpc>) -> Router {
-        build_router(test_state_with_rpc(rpc))
+        build_router(test_state_with_rpc(rpc, true))
     }
 
     fn test_app() -> Router {
@@ -410,7 +495,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_approve_succeeds_and_blocks_second_approval() {
+    async fn post_approve_executes_and_blocks_reuse() {
         let app = test_app();
         let intent_body = format!(
             r#"{{"kind":"transfer_sol","amount_sol":0.005,"recipient":"{ALLOWED_RECIPIENT}"}}"#
@@ -422,9 +507,14 @@ mod tests {
         let approve_body = format!(r#"{{"receipt_id":"{receipt_id}","approved_by":"vinicius"}}"#);
         let (approve_status, approve_json) = post_json(&app, "/approve", &approve_body).await;
         assert_eq!(approve_status, StatusCode::OK);
-        assert_eq!(approve_json["status"], "approved");
+        assert_eq!(approve_json["status"], "executed");
         assert_eq!(approve_json["approval"]["approved_by"], "vinicius");
-        assert_eq!(approve_json["approval"]["approved_receipt_id"], receipt_id);
+        assert!(
+            approve_json["explorer_url"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("?cluster=devnet")
+        );
 
         let (reuse_status, reuse_json) = post_json(&app, "/approve", &approve_body).await;
         assert_eq!(reuse_status, StatusCode::CONFLICT);
@@ -433,10 +523,10 @@ mod tests {
 
     #[tokio::test]
     async fn post_approve_rejects_expired_receipt() {
-        let state = test_state_with_rpc(Arc::new(MockRpcClient::default()));
+        let state = test_state_with_rpc(Arc::new(MockRpcClient::default()), true);
         let expired_receipt = Receipt::from_draft(ReceiptDraft {
             network: "devnet".to_string(),
-            from: SENDER_PUBKEY.to_string(),
+            from: state.sender_pubkey.clone(),
             to: ALLOWED_RECIPIENT.to_string(),
             amount_lamports: 5_000_000,
             estimated_fee_lamports: 5_000,
