@@ -1,0 +1,7 @@
+network = "devnet"
+max_tx_sol = 0.01
+max_daily_sol = 0.05
+allowed_programs = ["11111111111111111111111111111111"]
+allowed_recipients = [
+  "7aSDp11gPbCCew7yMSQKuBLr6pcKfgwRPtp2QgAE89f3",
+]

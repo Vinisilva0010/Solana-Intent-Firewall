@@ -5,7 +5,9 @@ edition = "2024"
 
 [dependencies]
 axum = "0.8"
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
+toml = "0.8"
 
 [dev-dependencies]
 http-body-util = "0.1"
