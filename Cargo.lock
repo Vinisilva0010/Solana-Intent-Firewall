@@ -472,6 +472,7 @@ dependencies = [
  "axum",
  "http-body-util",
  "serde",
+ "serde_json",
  "tokio",
  "toml",
  "tower",
