@@ -1,0 +1,11 @@
+/target/
+.env
+.env.*
+!.env.example
+*keypair*.json
+*wallet*.json
+id.json
+*.pem
+*.key
+.DS_Store
+*.swp
