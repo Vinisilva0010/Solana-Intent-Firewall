@@ -6,6 +6,8 @@ pub mod simulate;
 
 use crate::intent::Intent;
 use crate::policy::{PolicyDecision, PolicyEngine};
+use crate::receipt::Receipt;
+use crate::simulate::{SolanaRpc, simulate_transfer};
 use axum::{
     Json, Router,
     extract::{State, rejection::JsonRejection},
@@ -19,12 +21,16 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 pub struct AppState {
     pub policy: Arc<Mutex<PolicyEngine>>,
+    pub rpc: Arc<dyn SolanaRpc>,
+    pub sender_pubkey: String,
 }
 
 impl AppState {
-    pub fn new(policy: PolicyEngine) -> Self {
+    pub fn new(policy: PolicyEngine, rpc: Arc<dyn SolanaRpc>, sender_pubkey: String) -> Self {
         Self {
             policy: Arc::new(Mutex::new(policy)),
+            rpc,
+            sender_pubkey,
         }
     }
 }
@@ -32,16 +38,10 @@ impl AppState {
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IntentResponse {
-    PendingSimulation {
-        amount_lamports: u64,
-        intent: Intent,
-    },
-    Blocked {
-        reason: String,
-    },
-    Invalid {
-        error: String,
-    },
+    PendingApproval { receipt: Receipt },
+    Blocked { reason: String },
+    Invalid { error: String },
+    SimulationFailed { error: String },
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -83,18 +83,34 @@ async fn create_intent(
         engine.evaluate(&intent)
     };
 
-    match decision {
-        PolicyDecision::Approved { amount_lamports } => (
+    let amount_lamports = match decision {
+        PolicyDecision::Approved { amount_lamports } => amount_lamports,
+        PolicyDecision::Blocked { reason } => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(IntentResponse::Blocked {
+                    reason: reason.to_string(),
+                }),
+            );
+        }
+    };
+
+    match simulate_transfer(
+        state.rpc.as_ref(),
+        &state.sender_pubkey,
+        &intent,
+        amount_lamports,
+    )
+    .await
+    {
+        Ok(receipt) => (
             StatusCode::OK,
-            Json(IntentResponse::PendingSimulation {
-                amount_lamports,
-                intent,
-            }),
+            Json(IntentResponse::PendingApproval { receipt }),
         ),
-        PolicyDecision::Blocked { reason } => (
-            StatusCode::FORBIDDEN,
-            Json(IntentResponse::Blocked {
-                reason: reason.to_string(),
+        Err(err) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(IntentResponse::SimulationFailed {
+                error: err.to_string(),
             }),
         ),
     }
@@ -105,6 +121,7 @@ mod tests {
     use super::*;
     use crate::intent::SYSTEM_PROGRAM_ID;
     use crate::policy::PolicyConfig;
+    use crate::simulate::test_support::MockRpcClient;
     use axum::{
         body::Body,
         http::{Request, header},
@@ -113,9 +130,10 @@ mod tests {
     use serde_json::Value;
     use tower::ServiceExt;
 
+    const SENDER_PUBKEY: &str = "BG4z7PWwVFuHb46DdvDW1raihiYJYQpoC3RixRGTB3FY";
     const ALLOWED_RECIPIENT: &str = "7aSDp11gPbCCew7yMSQKuBLr6pcKfgwRPtp2QgAE89f3";
 
-    fn test_app() -> Router {
+    fn test_app_with_rpc(rpc: Arc<dyn SolanaRpc>) -> Router {
         let config = PolicyConfig {
             network: "devnet".to_string(),
             max_tx_lamports: 10_000_000,
@@ -123,7 +141,15 @@ mod tests {
             allowed_programs: vec![SYSTEM_PROGRAM_ID.to_string()],
             allowed_recipients: vec![ALLOWED_RECIPIENT.to_string()],
         };
-        build_router(AppState::new(PolicyEngine::new(config)))
+        build_router(AppState::new(
+            PolicyEngine::new(config),
+            rpc,
+            SENDER_PUBKEY.to_string(),
+        ))
+    }
+
+    fn test_app() -> Router {
+        test_app_with_rpc(Arc::new(MockRpcClient::default()))
     }
 
     async fn post_intent(app: Router, body: &str) -> (StatusCode, Value) {
@@ -177,16 +203,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_intents_approves_valid_request_as_pending_simulation() {
+    async fn post_intents_simulates_and_returns_receipt() {
         let body = format!(
             r#"{{"kind":"transfer_sol","amount_sol":0.005,"recipient":"{ALLOWED_RECIPIENT}"}}"#
         );
         let (status, json) = post_intent(test_app(), &body).await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["status"], "pending_simulation");
-        assert_eq!(json["amount_lamports"], 5_000_000);
-        assert_eq!(json["intent"]["network"], "devnet");
+        assert_eq!(json["status"], "pending_approval");
+        assert_eq!(json["receipt"]["amount_lamports"], 5_000_000);
+        assert_eq!(json["receipt"]["estimated_fee_lamports"], 5_000);
+        assert_eq!(json["receipt"]["balance_after_lamports"], 994_995_000);
+        assert_eq!(json["receipt"]["receipt_id"].as_str().unwrap().len(), 64);
+    }
+
+    #[tokio::test]
+    async fn post_intents_returns_error_when_simulation_fails() {
+        let rpc = Arc::new(MockRpcClient {
+            sim_err: Some("InsufficientFundsForRent".to_string()),
+            ..Default::default()
+        });
+        let body = format!(
+            r#"{{"kind":"transfer_sol","amount_sol":0.005,"recipient":"{ALLOWED_RECIPIENT}"}}"#
+        );
+        let (status, json) = post_intent(test_app_with_rpc(rpc), &body).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json["status"], "simulation_failed");
+        assert!(json.get("receipt").is_none());
     }
 
     #[tokio::test]

@@ -1,8 +1,12 @@
 use solana_intent_firewall::{
     AppState, build_router,
     policy::{PolicyConfig, PolicyEngine},
+    simulate::{DEFAULT_DEVNET_RPC_URL, DevnetRpcClient},
 };
 use std::net::SocketAddr;
+use std::sync::Arc;
+
+const DEFAULT_SENDER_PUBKEY: &str = "BG4z7PWwVFuHb46DdvDW1raihiYJYQpoC3RixRGTB3FY";
 
 #[tokio::main]
 async fn main() {
@@ -11,7 +15,13 @@ async fn main() {
     let config = PolicyConfig::from_file(&policy_path)
         .unwrap_or_else(|err| panic!("failed to load policy config from {policy_path}: {err}"));
 
-    let state = AppState::new(PolicyEngine::new(config));
+    let rpc_url =
+        std::env::var("SOLANA_RPC_URL").unwrap_or_else(|_| DEFAULT_DEVNET_RPC_URL.to_string());
+    let sender_pubkey =
+        std::env::var("SENDER_PUBKEY").unwrap_or_else(|_| DEFAULT_SENDER_PUBKEY.to_string());
+
+    let rpc = Arc::new(DevnetRpcClient::new(rpc_url));
+    let state = AppState::new(PolicyEngine::new(config), rpc, sender_pubkey);
 
     let port: u16 = std::env::var("PORT")
         .ok()
