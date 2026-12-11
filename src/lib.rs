@@ -215,8 +215,8 @@ async fn approve_receipt(
     };
 
     {
-        let mut engine = state.policy.lock().expect("policy mutex poisoned");
-        if let Err(reason) = engine.record_spend(receipt.amount_lamports) {
+        let engine = state.policy.lock().expect("policy mutex poisoned");
+        if let Err(reason) = engine.check_daily_capacity(receipt.amount_lamports) {
             return (
                 StatusCode::FORBIDDEN,
                 Json(ApproveResponse::Rejected {
@@ -238,6 +238,10 @@ async fn approve_receipt(
         .await
     {
         Ok(sent) => {
+            {
+                let mut engine = state.policy.lock().expect("policy mutex poisoned");
+                let _ = engine.record_spend(receipt.amount_lamports);
+            }
             let mut store = state.receipts.lock().expect("receipts mutex poisoned");
             if let Err(err) = store.mark_executed_at(
                 &receipt.receipt_id,
@@ -582,5 +586,23 @@ mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let html = String::from_utf8(body.to_vec()).unwrap();
         assert!(html.contains("Solana Intent Firewall"));
+    }
+
+    #[tokio::test]
+    async fn post_approve_does_not_consume_daily_budget_when_broadcast_fails() {
+        let rpc = Arc::new(MockRpcClient {
+            send_err: Some("RPC timeout".to_string()),
+            ..Default::default()
+        });
+        let state = test_state_with_rpc(rpc, true);
+        let app = build_router(state.clone());
+        let body = format!(r#"{{"kind":"transfer_sol","amount_sol":0.01,"recipient":"{ALLOWED_RECIPIENT}"}}"#);
+        let (st, j) = post_json(&app, "/intents", &body).await;
+        assert_eq!(st, StatusCode::OK);
+        let id = j["receipt"]["receipt_id"].as_str().unwrap();
+        let (ast, aj) = post_json(&app, "/approve", &format!(r#"{{"receipt_id":"{id}","approved_by":"vinicius"}}"#)).await;
+        assert_eq!(ast, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(aj["status"], "rejected");
+        assert_eq!(state.policy.lock().unwrap().daily_spent_lamports(), 0);
     }
 }

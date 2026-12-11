@@ -160,7 +160,27 @@ impl PolicyEngine {
     }
 
     pub fn daily_spent_lamports(&self) -> u64 {
-        self.daily_spent_lamports
+        self.effective_daily_spent()
+    }
+
+    fn effective_daily_spent(&self) -> u64 {
+        if current_utc_day() != self.tracked_utc_day {
+            0
+        } else {
+            self.daily_spent_lamports
+        }
+    }
+
+    pub fn check_daily_capacity(&self, amount_lamports: u64) -> Result<(), PolicyBlockReason> {
+        let spent = self.effective_daily_spent();
+        match spent.checked_add(amount_lamports) {
+            Some(total) if total <= self.config.max_daily_lamports => Ok(()),
+            _ => Err(PolicyBlockReason::ExceedsDailyLimit {
+                spent_lamports: spent,
+                requested_lamports: amount_lamports,
+                max_daily_lamports: self.config.max_daily_lamports,
+            }),
+        }
     }
 
     fn reset_if_new_day(&mut self) {
@@ -228,18 +248,9 @@ impl PolicyEngine {
             };
         }
 
-        let projected_daily = self.daily_spent_lamports.checked_add(amount_lamports);
-        match projected_daily {
-            Some(total) if total <= self.config.max_daily_lamports => {
-                PolicyDecision::Approved { amount_lamports }
-            }
-            _ => PolicyDecision::Blocked {
-                reason: PolicyBlockReason::ExceedsDailyLimit {
-                    spent_lamports: self.daily_spent_lamports,
-                    requested_lamports: amount_lamports,
-                    max_daily_lamports: self.config.max_daily_lamports,
-                },
-            },
+        match self.check_daily_capacity(amount_lamports) {
+            Ok(()) => PolicyDecision::Approved { amount_lamports },
+            Err(reason) => PolicyDecision::Blocked { reason },
         }
     }
 
@@ -443,5 +454,18 @@ mod tests {
                 .iter()
                 .any(|r| r == ALLOWED_RECIPIENT)
         );
+    }
+
+    #[test]
+    fn evaluate_resets_daily_spend_on_new_utc_day() {
+        let mut engine = default_engine();
+        let intent = sample_intent(0.01, ALLOWED_RECIPIENT, "devnet");
+        for _ in 0..5 {
+            assert!(matches!(engine.evaluate_and_record(&intent), PolicyDecision::Approved { .. }));
+        }
+        assert!(matches!(engine.evaluate(&intent), PolicyDecision::Blocked { .. }));
+        engine.tracked_utc_day = current_utc_day().saturating_sub(1);
+        assert_eq!(engine.daily_spent_lamports(), 0);
+        assert_eq!(engine.evaluate(&intent), PolicyDecision::Approved { amount_lamports: 10_000_000 });
     }
 }

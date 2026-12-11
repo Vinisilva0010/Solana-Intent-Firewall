@@ -122,7 +122,7 @@
       if (data.status === 'pending_approval') {
         const r = data.receipt;
         renderCard('status-warn', `
-          <strong>Recibo pronto para aprovação humana (expira em 5 min)</strong>
+          <strong>Recibo pronto para aprovação humana (expira em 60 s)</strong>
           <div class="grid">
             <div class="field"><span class="label">Valor</span><strong>${esc(r.amount_sol.toFixed(6))} SOL</strong></div>
             <div class="field"><span class="label">Destinatário</span><span class="mono">${esc(r.to)}</span></div>

@@ -5,10 +5,22 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const RECEIPT_TTL_SECONDS: u64 = 300;
-pub const APPROVAL_TTL_SECONDS: u64 = 300;
+pub const RECEIPT_TTL_SECONDS: u64 = 60;
+pub const APPROVAL_TTL_SECONDS: u64 = 60;
+
+static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn generate_nonce() -> String {
+    let seq = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before UNIX_EPOCH")
+        .as_nanos();
+    format!("{nanos}-{seq}")
+}
 
 pub fn current_unix_timestamp() -> u64 {
     SystemTime::now()
@@ -20,6 +32,7 @@ pub fn current_unix_timestamp() -> u64 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Receipt {
     pub receipt_id: String,
+    pub nonce: String,
     pub network: String,
     pub from: String,
     pub to: String,
@@ -66,6 +79,7 @@ impl Receipt {
 
         let mut receipt = Self {
             receipt_id: String::new(),
+            nonce: generate_nonce(),
             network: draft.network,
             from: draft.from,
             to: draft.to,
@@ -89,7 +103,8 @@ impl Receipt {
 
     pub fn compute_hash(&self) -> String {
         let canonical = format!(
-            "v1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "v2|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.nonce,
             self.network,
             self.from,
             self.to,
@@ -524,5 +539,21 @@ mod tests {
             .verify_for_execution_at(&approved_receipt, &approval, t0 + 25)
             .expect_err("executing same receipt twice must fail");
         assert!(matches!(reuse_exec, ApprovalError::AlreadyUsed { .. }));
+    }
+
+    #[test]
+    fn identical_receipts_same_second_have_distinct_ids() {
+        let t0 = 1_700_000_000;
+        let r1 = sample_receipt_at(t0);
+        let r2 = sample_receipt_at(t0);
+        assert_ne!(r1.nonce, r2.nonce);
+        assert_ne!(r1.receipt_id, r2.receipt_id);
+        let mut store = ReceiptStore::new();
+        store.insert_pending(r1.clone()).unwrap();
+        store.insert_pending(r2.clone()).unwrap();
+        assert!(store.get(&r1.receipt_id).is_some());
+        assert!(store.get(&r2.receipt_id).is_some());
+        assert_eq!(RECEIPT_TTL_SECONDS, 60);
+        assert_eq!(APPROVAL_TTL_SECONDS, 60);
     }
 }

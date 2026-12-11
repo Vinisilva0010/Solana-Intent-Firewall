@@ -411,6 +411,7 @@ pub mod test_support {
         pub fee: u64,
         pub sim_err: Option<String>,
         pub send_signature: String,
+        pub send_err: Option<String>,
     }
 
     impl Default for MockRpcClient {
@@ -423,6 +424,7 @@ pub mod test_support {
                 sim_err: None,
                 send_signature: "MockDevnetSig1111111111111111111111111111111111111111111111"
                     .to_string(),
+                send_err: None,
             }
         }
     }
@@ -470,7 +472,17 @@ pub mod test_support {
             _signed_tx_base64: &str,
         ) -> BoxFuture<'_, Result<String, SimulationError>> {
             let sig = self.send_signature.clone();
-            Box::pin(async move { Ok(sig) })
+            let err = self.send_err.clone();
+            Box::pin(async move {
+                if let Some(detail) = err {
+                    Err(SimulationError::RpcError {
+                        method: "sendTransaction".to_string(),
+                        detail,
+                    })
+                } else {
+                    Ok(sig)
+                }
+            })
         }
     }
 }
