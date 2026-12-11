@@ -10,6 +10,7 @@ use solana_intent_firewall::{
     policy::{PolicyConfig, PolicyEngine},
     receipt::{APPROVAL_TTL_SECONDS, ApprovalError, Receipt, ReceiptDraft, ReceiptStore, current_unix_timestamp},
     signer::{DevnetSigner, SignerError},
+    signer_ipc::SignerBackend,
     simulate::{BoxFuture, DEVNET_GENESIS_HASH, SimulationError, SimulationOutcome, SolanaRpc},
 };
 use std::sync::Arc;
@@ -46,7 +47,7 @@ fn build_test_env() -> (Router, AppState, Arc<DevnetSigner>) {
         allowed_programs: vec![SYSTEM_PROGRAM_ID.to_string()],
         allowed_recipients: vec![ALLOWED_RECIPIENT.to_string()],
     };
-    let state = AppState::new(PolicyEngine::new(config), Arc::new(TestDevnetRpc), signer.pubkey_base58().to_string(), Some(signer.clone()), Some("test-approve-token".to_string()), Arc::new(AuditLogger::noop()));
+    let state = AppState::new(PolicyEngine::new(config), Arc::new(TestDevnetRpc), signer.pubkey_base58().to_string(), Some(signer.clone() as Arc<dyn SignerBackend>), Some("test-approve-token".to_string()), Arc::new(AuditLogger::noop()));
     (build_router(state.clone()), state, signer)
 }
 

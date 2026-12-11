@@ -2,7 +2,7 @@ use solana_intent_firewall::{
     AppState, build_router,
     audit::AuditLogger,
     policy::{PolicyConfig, PolicyEngine},
-    signer::DevnetSigner,
+    signer_ipc::{SignerBackend, UnixSocketSignerClient},
     simulate::{DEFAULT_DEVNET_RPC_URL, DevnetRpcClient},
 };
 use std::net::SocketAddr;
@@ -19,27 +19,29 @@ async fn main() {
 
     let rpc_url =
         std::env::var("SOLANA_RPC_URL").unwrap_or_else(|_| DEFAULT_DEVNET_RPC_URL.to_string());
+    let sender_pubkey =
+        std::env::var("SENDER_PUBKEY").unwrap_or_else(|_| DEFAULT_SENDER_PUBKEY.to_string());
 
-    let signer = DevnetSigner::from_env()
-        .unwrap_or_else(|err| panic!("invalid devnet signer configuration: {err}"))
-        .map(Arc::new);
+    let signer: Option<Arc<dyn SignerBackend>> = std::env::var("SIGNER_SOCKET_PATH")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|path| {
+            println!("isolated signer_daemon client configured on unix://{path}");
+            Arc::new(UnixSocketSignerClient::new(path)) as Arc<dyn SignerBackend>
+        });
 
-    let sender_pubkey = signer
-        .as_ref()
-        .map(|s| s.pubkey_base58().to_string())
-        .or_else(|| std::env::var("SENDER_PUBKEY").ok())
-        .unwrap_or_else(|| DEFAULT_SENDER_PUBKEY.to_string());
-
-    if signer.is_some() {
-        println!("devnet signer enabled for pubkey {sender_pubkey}");
-    } else {
-        println!("running in simulation-only mode (no devnet signer env var set)");
+    if signer.is_none() {
+        println!("running in simulation-only mode (SIGNER_SOCKET_PATH not set)");
     }
 
-    let rpc = Arc::new(DevnetRpcClient::new(rpc_url));
-    let approve_token = std::env::var("APPROVE_API_TOKEN").ok().filter(|v| !v.trim().is_empty());
-    let audit_path = std::env::var("AUDIT_LOG_PATH").unwrap_or_else(|_| "logs/audit.jsonl".to_string());
+    let approve_token = std::env::var("APPROVE_API_TOKEN")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let audit_path =
+        std::env::var("AUDIT_LOG_PATH").unwrap_or_else(|_| "logs/audit.jsonl".to_string());
     let audit = Arc::new(AuditLogger::to_file(audit_path));
+
+    let rpc = Arc::new(DevnetRpcClient::new(rpc_url));
     let state = AppState::new(PolicyEngine::new(config), rpc, sender_pubkey, signer, approve_token, audit);
 
     let port: u16 = std::env::var("PORT")

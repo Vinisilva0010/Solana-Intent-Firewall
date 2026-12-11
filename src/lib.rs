@@ -3,6 +3,7 @@ pub mod intent;
 pub mod policy;
 pub mod receipt;
 pub mod signer;
+pub mod signer_ipc;
 pub mod simulate;
 
 use crate::audit::AuditLogger;
@@ -11,7 +12,7 @@ use crate::policy::{PolicyDecision, PolicyEngine};
 use crate::receipt::{
     ApprovalError, ApprovalRecord, Receipt, ReceiptStore, current_unix_timestamp,
 };
-use crate::signer::DevnetSigner;
+use crate::signer_ipc::SignerBackend;
 use crate::simulate::{SolanaRpc, simulate_transfer};
 use axum::{
     Json, Router,
@@ -29,7 +30,7 @@ pub struct AppState {
     pub rpc: Arc<dyn SolanaRpc>,
     pub sender_pubkey: String,
     pub receipts: Arc<Mutex<ReceiptStore>>,
-    pub signer: Option<Arc<DevnetSigner>>,
+    pub signer: Option<Arc<dyn SignerBackend>>,
     pub approve_token: Option<String>,
     pub audit: Arc<AuditLogger>,
 }
@@ -39,7 +40,7 @@ impl AppState {
         policy: PolicyEngine,
         rpc: Arc<dyn SolanaRpc>,
         sender_pubkey: String,
-        signer: Option<Arc<DevnetSigner>>,
+        signer: Option<Arc<dyn SignerBackend>>,
         approve_token: Option<String>,
         audit: Arc<AuditLogger>,
     ) -> Self {
@@ -344,6 +345,7 @@ mod tests {
     use crate::intent::SYSTEM_PROGRAM_ID;
     use crate::policy::PolicyConfig;
     use crate::receipt::ReceiptDraft;
+    use crate::signer::DevnetSigner;
     use crate::simulate::test_support::MockRpcClient;
     use axum::{
         body::Body,
@@ -366,8 +368,8 @@ mod tests {
     }
 
     fn test_state_with_rpc(rpc: Arc<dyn SolanaRpc>, with_signer: bool) -> AppState {
-        let signer = if with_signer { Some(test_signer()) } else { None };
-        let sender_pubkey = signer
+        let dev_signer = if with_signer { Some(test_signer()) } else { None };
+        let sender_pubkey = dev_signer
             .as_ref()
             .map(|s| s.pubkey_base58().to_string())
             .unwrap_or_else(|| "BG4z7PWwVFuHb46DdvDW1raihiYJYQpoC3RixRGTB3FY".to_string());
@@ -378,6 +380,7 @@ mod tests {
             allowed_programs: vec![SYSTEM_PROGRAM_ID.to_string()],
             allowed_recipients: vec![ALLOWED_RECIPIENT.to_string()],
         };
+        let signer = dev_signer.map(|s| s as Arc<dyn SignerBackend>);
         AppState::new(PolicyEngine::new(config), rpc, sender_pubkey, signer, Some("test-approve-token".to_string()), Arc::new(AuditLogger::noop()))
     }
 
