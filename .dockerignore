@@ -1,0 +1,9 @@
+target/
+.git/
+.env
+.env.*
+*keypair*.json
+*wallet*.json
+id.json
+*.pem
+*.key
