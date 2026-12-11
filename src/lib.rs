@@ -1,9 +1,11 @@
+pub mod audit;
 pub mod intent;
 pub mod policy;
 pub mod receipt;
 pub mod signer;
 pub mod simulate;
 
+use crate::audit::AuditLogger;
 use crate::intent::Intent;
 use crate::policy::{PolicyDecision, PolicyEngine};
 use crate::receipt::{
@@ -14,7 +16,7 @@ use crate::simulate::{SolanaRpc, simulate_transfer};
 use axum::{
     Json, Router,
     extract::{State, rejection::JsonRejection},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse},
     routing::{get, post},
 };
@@ -28,6 +30,8 @@ pub struct AppState {
     pub sender_pubkey: String,
     pub receipts: Arc<Mutex<ReceiptStore>>,
     pub signer: Option<Arc<DevnetSigner>>,
+    pub approve_token: Option<String>,
+    pub audit: Arc<AuditLogger>,
 }
 
 impl AppState {
@@ -36,6 +40,8 @@ impl AppState {
         rpc: Arc<dyn SolanaRpc>,
         sender_pubkey: String,
         signer: Option<Arc<DevnetSigner>>,
+        approve_token: Option<String>,
+        audit: Arc<AuditLogger>,
     ) -> Self {
         Self {
             policy: Arc::new(Mutex::new(policy)),
@@ -43,8 +49,21 @@ impl AppState {
             sender_pubkey,
             receipts: Arc::new(Mutex::new(ReceiptStore::new())),
             signer,
+            approve_token,
+            audit,
         }
     }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[derive(Debug, Serialize)]
@@ -134,6 +153,7 @@ async fn create_intent(
     let amount_lamports = match decision {
         PolicyDecision::Approved { amount_lamports } => amount_lamports,
         PolicyDecision::Blocked { reason } => {
+            state.audit.record("intent_blocked", None, None, reason.to_string());
             return (
                 StatusCode::FORBIDDEN,
                 Json(IntentResponse::Blocked {
@@ -161,6 +181,12 @@ async fn create_intent(
                     }),
                 );
             }
+            state.audit.record(
+                "intent_simulated",
+                Some(&receipt.receipt_id),
+                None,
+                format!("{} lamports -> {}", receipt.amount_lamports, receipt.to),
+            );
             (
                 StatusCode::OK,
                 Json(IntentResponse::PendingApproval { receipt }),
@@ -177,8 +203,31 @@ async fn create_intent(
 
 async fn approve_receipt(
     State(state): State<AppState>,
+    headers: HeaderMap,
     payload: Result<Json<ApproveRequest>, JsonRejection>,
 ) -> impl IntoResponse {
+    let Some(expected_token) = state.approve_token.as_deref().filter(|t| !t.is_empty()) else {
+        state.audit.record("approve_unavailable", None, None, "APPROVE_API_TOKEN not set");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApproveResponse::Rejected {
+                error: "APPROVE_API_TOKEN nao configurado no servidor".to_string(),
+            }),
+        );
+    };
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+    if !matches!(provided, Some(tok) if constant_time_eq(tok.as_bytes(), expected_token.as_bytes())) {
+        state.audit.record("approve_unauthorized", None, None, "missing or invalid bearer token");
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApproveResponse::Rejected {
+                error: "token Bearer ausente ou invalido".to_string(),
+            }),
+        );
+    }
     let Json(req) = match payload {
         Ok(json) => json,
         Err(rejection) => {
@@ -242,6 +291,12 @@ async fn approve_receipt(
                 let mut engine = state.policy.lock().expect("policy mutex poisoned");
                 let _ = engine.record_spend(receipt.amount_lamports);
             }
+            state.audit.record(
+                "tx_executed",
+                Some(&receipt.receipt_id),
+                Some(&approval.approved_by),
+                sent.signature.clone(),
+            );
             let mut store = state.receipts.lock().expect("receipts mutex poisoned");
             if let Err(err) = store.mark_executed_at(
                 &receipt.receipt_id,
@@ -266,12 +321,20 @@ async fn approve_receipt(
                 }),
             )
         }
-        Err(err) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(ApproveResponse::Rejected {
-                error: err.to_string(),
-            }),
-        ),
+        Err(err) => {
+            state.audit.record(
+                "tx_broadcast_failed",
+                Some(&receipt.receipt_id),
+                Some(&approval.approved_by),
+                err.to_string(),
+            );
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(ApproveResponse::Rejected {
+                    error: err.to_string(),
+                }),
+            )
+        }
     }
 }
 
@@ -315,7 +378,7 @@ mod tests {
             allowed_programs: vec![SYSTEM_PROGRAM_ID.to_string()],
             allowed_recipients: vec![ALLOWED_RECIPIENT.to_string()],
         };
-        AppState::new(PolicyEngine::new(config), rpc, sender_pubkey, signer)
+        AppState::new(PolicyEngine::new(config), rpc, sender_pubkey, signer, Some("test-approve-token".to_string()), Arc::new(AuditLogger::noop()))
     }
 
     fn test_app_with_rpc(rpc: Arc<dyn SolanaRpc>) -> Router {
@@ -334,6 +397,7 @@ mod tests {
                     .method("POST")
                     .uri(uri)
                     .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer test-approve-token")
                     .body(Body::from(body.to_string()))
                     .expect("valid request"),
             )
@@ -604,5 +668,48 @@ mod tests {
         assert_eq!(ast, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(aj["status"], "rejected");
         assert_eq!(state.policy.lock().unwrap().daily_spent_lamports(), 0);
+    }
+
+    #[tokio::test]
+    async fn post_approve_rejects_missing_or_wrong_bearer_token() {
+        let app = test_app();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/approve")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"receipt_id":"abc"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let req2 = Request::builder()
+            .method("POST")
+            .uri("/approve")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, "Bearer wrong-token")
+            .body(Body::from(r#"{"receipt_id":"abc"}"#))
+            .unwrap();
+        let res2 = app.oneshot(req2).await.unwrap();
+        assert_eq!(res2.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn post_approve_persists_jsonl_audit_events() {
+        let log_path = std::env::temp_dir().join(format!("sif-route-audit-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&log_path);
+        let mut state = test_state_with_rpc(Arc::new(MockRpcClient::default()), true);
+        state.audit = Arc::new(AuditLogger::to_file(&log_path));
+        let app = build_router(state);
+
+        let body = format!(r#"{{"kind":"transfer_sol","amount_sol":0.005,"recipient":"{ALLOWED_RECIPIENT}"}}"#);
+        let (_, j) = post_json(&app, "/intents", &body).await;
+        let id = j["receipt"]["receipt_id"].as_str().unwrap();
+        let (st, _) = post_json(&app, "/approve", &format!(r#"{{"receipt_id":"{id}","approved_by":"vinicius"}}"#)).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains("intent_simulated"));
+        assert!(content.contains("tx_executed"));
+        let _ = std::fs::remove_file(&log_path);
     }
 }

@@ -9,3 +9,4 @@ id.json
 *.key
 .DS_Store
 *.swp
+logs/

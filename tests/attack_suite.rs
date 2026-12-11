@@ -5,7 +5,7 @@ use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use solana_intent_firewall::{
-    AppState, build_router,
+    AppState, audit::AuditLogger, build_router,
     intent::SYSTEM_PROGRAM_ID,
     policy::{PolicyConfig, PolicyEngine},
     receipt::{APPROVAL_TTL_SECONDS, ApprovalError, Receipt, ReceiptDraft, ReceiptStore, current_unix_timestamp},
@@ -46,12 +46,12 @@ fn build_test_env() -> (Router, AppState, Arc<DevnetSigner>) {
         allowed_programs: vec![SYSTEM_PROGRAM_ID.to_string()],
         allowed_recipients: vec![ALLOWED_RECIPIENT.to_string()],
     };
-    let state = AppState::new(PolicyEngine::new(config), Arc::new(TestDevnetRpc), signer.pubkey_base58().to_string(), Some(signer.clone()));
+    let state = AppState::new(PolicyEngine::new(config), Arc::new(TestDevnetRpc), signer.pubkey_base58().to_string(), Some(signer.clone()), Some("test-approve-token".to_string()), Arc::new(AuditLogger::noop()));
     (build_router(state.clone()), state, signer)
 }
 
 async fn post_json(app: &Router, uri: &str, body: &str) -> (StatusCode, Value) {
-    let req = Request::builder().method("POST").uri(uri).header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_string())).unwrap();
+    let req = Request::builder().method("POST").uri(uri).header(header::CONTENT_TYPE, "application/json").header(header::AUTHORIZATION, "Bearer test-approve-token").body(Body::from(body.to_string())).unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
     let status = res.status();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
@@ -193,4 +193,17 @@ async fn attack_08_unlisted_recipient_is_blocked() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(json["status"], "blocked");
     assert!(json["reason"].as_str().unwrap_or_default().contains("lista permitida"));
+}
+
+#[tokio::test]
+async fn attack_09_unauthenticated_approve_is_rejected() {
+    let (app, _, _) = build_test_env();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/approve")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"receipt_id":"any"}"#))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }

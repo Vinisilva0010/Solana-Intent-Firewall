@@ -1,5 +1,6 @@
 use solana_intent_firewall::{
     AppState, build_router,
+    audit::AuditLogger,
     policy::{PolicyConfig, PolicyEngine},
     signer::DevnetSigner,
     simulate::{DEFAULT_DEVNET_RPC_URL, DevnetRpcClient},
@@ -36,7 +37,10 @@ async fn main() {
     }
 
     let rpc = Arc::new(DevnetRpcClient::new(rpc_url));
-    let state = AppState::new(PolicyEngine::new(config), rpc, sender_pubkey, signer);
+    let approve_token = std::env::var("APPROVE_API_TOKEN").ok().filter(|v| !v.trim().is_empty());
+    let audit_path = std::env::var("AUDIT_LOG_PATH").unwrap_or_else(|_| "logs/audit.jsonl".to_string());
+    let audit = Arc::new(AuditLogger::to_file(audit_path));
+    let state = AppState::new(PolicyEngine::new(config), rpc, sender_pubkey, signer, approve_token, audit);
 
     let port: u16 = std::env::var("PORT")
         .ok()

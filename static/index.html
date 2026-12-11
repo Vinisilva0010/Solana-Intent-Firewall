@@ -48,6 +48,9 @@
     <div class="card">
       <div class="label">Pedido em linguagem natural (como num chat de IA)</div>
       <div class="row">
+        <input id="tokenInput" type="password" placeholder="Approve Bearer Token (APPROVE_API_TOKEN)" style="max-width:260px" />
+      </div>
+      <div class="row">
         <input id="promptInput" type="text" placeholder="Ex.: transferir 0,005 SOL para 7aSDp11gPbCCew7yMSQKuBLr6pcKfgwRPtp2QgAE89f3" />
         <button class="primary" onclick="submitPrompt()">Enviar intenção</button>
       </div>
@@ -143,9 +146,13 @@
 
     async function approveReceipt(receiptId) {
       renderCard('status-warn', '<strong>Validando aprovação e assinando na devnet...</strong>');
+      const token = document.getElementById('tokenInput').value.trim();
       const res = await fetch('/approve', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
+        },
         body: JSON.stringify({ receipt_id: receiptId, approved_by: 'web-demo' }),
       });
       const data = await res.json();
