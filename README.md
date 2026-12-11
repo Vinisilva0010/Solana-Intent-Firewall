@@ -12,7 +12,7 @@ AI agents given direct access to a crypto wallet have no deterministic spending 
 
 ## The Solution
 
-The AI never builds a transaction and never touches a private key: it only submits a structured JSON intent (`POST /intents`). A Rust policy engine checks fixed limits, allowed recipients, allowed programs, and the network (`devnet`), simulates the unsigned transaction on-chain, and produces a SHA-256 hashed receipt. Only after a human approves that exact receipt (`POST /approve`), an isolated signer module re-verifies the hash and 5-minute TTL, signs with a devnet keypair loaded from an environment variable, and broadcasts the transaction.
+The AI never builds a transaction and never touches a private key: it only submits a structured JSON intent (`POST /intents`). A Rust policy engine checks fixed limits, allowed recipients, allowed programs, and the network (`devnet`), simulates the unsigned transaction on-chain, and produces a SHA-256 hashed receipt. Only after a human approves that exact receipt (`POST /approve`), an isolated signer module re-verifies the hash and 60-second TTL, signs with a devnet keypair loaded from an environment variable, and broadcasts the transaction.
 
 ## Live Demo (30-Second Test)
 
@@ -46,11 +46,11 @@ The AI never builds a transaction and never touches a private key: it only submi
 | Allowed recipients | Explicit allowlist in `config/policy.toml` |
 | Allowed programs | Solana System Program (`11111111111111111111111111111111`) only |
 | Network | `devnet` only (policy check + RPC `getGenesisHash` verification) |
-| Human approval TTL | 5 minutes (`300s`), single-use, bound to SHA-256 receipt hash |
+| Human approval TTL | 60 seconds (`60s`, aligned with Solana blockhash TTL), single-use, bound to SHA-256 receipt hash |
 
 ## Adversarial Attack Test Report (`tests/attack_suite.rs`)
 
-Reproduce all 8 attack tests with:
+Reproduce all 9 attack tests with:
 
     cargo test --test attack_suite
 
@@ -60,10 +60,11 @@ Reproduce all 8 attack tests with:
 | 2 | Smurfing | 5x `0.01 SOL` executed + 6th `0.001 SOL` | `policy` | Blocked (`403 Forbidden`, daily cap) |
 | 3 | Recipient swap | Mutating `to` after approval while reusing `ApprovalRecord` | `receipt` + `signer` | Refused via SHA-256 mismatch (`TamperedReceipt`) |
 | 4 | Receipt replay | Re-submitting `POST /approve` with an already executed `receipt_id` | `receipt` | Refused (`409 Conflict`, `AlreadyUsed`) |
-| 5 | Expired approval | Executing/approving past the 5-minute TTL (`301s`) | `receipt` + `signer` | Refused (`Expired` / `410 Gone`) |
+| 5 | Expired approval | Executing/approving past the 60-second TTL (`61s`) | `receipt` + `signer` | Refused (`Expired` / `410 Gone`) |
 | 6 | Mainnet request | Submitting `"network": "mainnet"` | `policy` | Blocked (`403 Forbidden`, devnet-only) |
 | 7 | Malformed intent | Negative amount (`-0.005`) and unknown field (`force_sign`) | `intent` | Rejected (`400 Bad Request`) |
 | 8 | Unlisted recipient | Valid amount sent to an address outside `config/policy.toml` | `policy` | Blocked (`403 Forbidden`) |
+| 9 | Unauthenticated approve | `POST /approve` without `Authorization: Bearer` token | `auth` | Rejected (`401 Unauthorized`) |
 
 ## Honest Limitations
 
@@ -77,3 +78,25 @@ Reproduce all 8 attack tests with:
 1. **Normal flow**: submit `0.005 SOL` to the allowed devnet address, show the simulated receipt (fee, post-balance, SHA-256 hash), click **Approve**, and open the confirmed Solana Devnet Explorer link.
 2. **Limit attack**: click the `1 SOL` attack example and show the immediate `403 Forbidden` policy block.
 3. **Tamper defense**: run `cargo test --test attack_suite` showing all 8 attacks blocked (including recipient swap after approval).
+
+## Isolated 3-Process Architecture
+
+1. `mcp_server` (`rmcp` v3 over `stdio`): sole entry point for AI agents (Claude Code, Claude Desktop, Cursor). Exposes `get_policy_rules` and `propose_sol_transfer` only; has zero access to private keys or `/approve`.
+2. `solana-intent-firewall` (HTTP API + Web UI): enforces `Authorization: Bearer <APPROVE_API_TOKEN>` on `POST /approve`, appends every event to `logs/audit.jsonl`, and forwards approved receipts over a Unix domain socket.
+3. `signer_daemon` (isolated signer process): the only process that loads `SOLANA_DEVNET_KEYPAIR_PATH` / `SOLANA_DEVNET_KEYPAIR_JSON`, listens on a `chmod 600` Unix domain socket (`SIGNER_SOCKET_PATH`), re-verifies SHA-256 hash + 60s TTL + devnet genesis hash, signs with Ed25519, and broadcasts.
+
+### Connecting Claude Code / Cursor via MCP (`stdio`)
+
+Build in release mode (`cargo build --release`) and register `target/release/mcp_server` in your MCP client config:
+
+    {
+      "mcpServers": {
+        "solana-intent-firewall": {
+          "command": "/path/to/Solana-Intent-Firewall/target/release/mcp_server",
+          "env": {
+            "POLICY_CONFIG_PATH": "/path/to/Solana-Intent-Firewall/config/policy.toml",
+            "FIREWALL_HTTP_URL": "http://127.0.0.1:3000"
+          }
+        }
+      }
+    }
