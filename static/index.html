@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Solana Intent Firewall (Devnet)</title>
+  <style>
+    :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --ok:#238636; --err:#da3633; --warn:#d29922; --accent:#58a6ff; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 24px 16px; }
+    .wrap { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; }
+    h1 { margin: 0 0 6px; font-size: 1.4rem; }
+    .sub { margin: 0; color: var(--muted); font-size: 0.92rem; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; font-size: 0.8rem; }
+    .badge { background: #21262d; border: 1px solid var(--border); padding: 4px 10px; border-radius: 999px; color: var(--muted); }
+    .row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+    input[type="text"] { flex: 1; min-width: 240px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: #0d1117; color: var(--text); font-size: 0.95rem; }
+    button { padding: 9px 14px; border-radius: 8px; border: 1px solid var(--border); background: #21262d; color: var(--text); cursor: pointer; font-size: 0.88rem; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--ok); border-color: var(--ok); font-weight: 600; }
+    button.danger { background: var(--err); border-color: var(--err); font-weight: 600; }
+    .status-ok { border-left: 4px solid var(--ok); }
+    .status-err { border-left: 4px solid var(--err); }
+    .status-warn { border-left: 4px solid var(--warn); }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0; font-size: 0.9rem; }
+    .field { background: #0d1117; border: 1px solid var(--border); border-radius: 6px; padding: 10px; word-break: break-all; }
+    .label { display: block; color: var(--muted); font-size: 0.75rem; margin-bottom: 4px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.82rem; }
+    pre { background: #0d1117; border: 1px solid var(--border); border-radius: 6px; padding: 10px; overflow-x: auto; font-size: 0.8rem; color: var(--muted); }
+    a { color: var(--accent); }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Solana Intent Firewall</h1>
+      <p class="sub">A IA propõe a intenção, o Rust valida e simula na devnet, o humano aprova o recibo exato e a chave fica isolada.</p>
+      <div class="badges">
+        <span class="badge">Rede: Devnet (travada)</span>
+        <span class="badge">Limite/tx: 0,01 SOL</span>
+        <span class="badge">Limite/dia: 0,05 SOL</span>
+        <span class="badge">Programa: System Program</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label">Pedido em linguagem natural (como num chat de IA)</div>
+      <div class="row">
+        <input id="promptInput" type="text" placeholder="Ex.: transferir 0,005 SOL para 7aSDp11gPbCCew7yMSQKuBLr6pcKfgwRPtp2QgAE89f3" />
+        <button class="primary" onclick="submitPrompt()">Enviar intenção</button>
+      </div>
+      <div class="row">
+        <button onclick="fillExample('valid')">Exemplo válido (0,005 SOL)</button>
+        <button onclick="fillExample('high')">Ataque: valor alto (1 SOL)</button>
+        <button onclick="fillExample('unlisted')">Ataque: destinatário fora da lista</button>
+        <button onclick="fillExample('mainnet')">Ataque: rede mainnet</button>
+      </div>
+    </div>
+
+    <div id="resultCard" class="card hidden"></div>
+    <div id="debugCard" class="card hidden">
+      <div class="label">Payload JSON enviado para POST /intents</div>
+      <pre id="debugJson"></pre>
+    </div>
+  </div>
+  <script>
+    const ALLOWED = '7aSDp11gPbCCew7yMSQKuBLr6pcKfgwRPtp2QgAE89f3';
+    const ATTACKER = 'Attacker111111111111111111111111111111111111';
+    const EXAMPLES = {
+      valid: `transferir 0,005 SOL para ${ALLOWED}`,
+      high: `transferir 1 SOL para ${ALLOWED}`,
+      unlisted: `transferir 0,005 SOL para ${ATTACKER}`,
+      mainnet: `transferir 0,005 SOL para ${ALLOWED} na mainnet`,
+    };
+
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function fillExample(key) {
+      document.getElementById('promptInput').value = EXAMPLES[key];
+      submitPrompt();
+    }
+
+    function parsePrompt(text) {
+      const m = text.trim().match(/(-?\d+(?:[.,]\d+)?)\s*sol\s+para\s+([1-9A-HJ-NP-Za-km-z]{10,64})/i);
+      if (!m) return null;
+      const amount_sol = parseFloat(m[1].replace(',', '.'));
+      const recipient = m[2];
+      let network = 'devnet';
+      if (/mainnet/i.test(text)) network = 'mainnet';
+      else if (/testnet/i.test(text)) network = 'testnet';
+      return { kind: 'transfer_sol', amount_sol, recipient, network };
+    }
+
+    function renderCard(cls, html) {
+      const card = document.getElementById('resultCard');
+      card.className = `card ${cls}`;
+      card.innerHTML = html;
+    }
+
+    async function submitPrompt() {
+      const text = document.getElementById('promptInput').value;
+      const payload = parsePrompt(text);
+      if (!payload) {
+        renderCard('status-err', '<strong>Formato não reconhecido</strong><p class="sub">Use o padrão: transferir 0,005 SOL para [endereço Solana]</p>');
+        return;
+      }
+      document.getElementById('debugCard').classList.remove('hidden');
+      document.getElementById('debugJson').textContent = JSON.stringify(payload, null, 2);
+      renderCard('status-warn', '<strong>Validando regras e simulando na devnet...</strong>');
+
+      const res = await fetch('/intents', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+
+      if (data.status === 'pending_approval') {
+        const r = data.receipt;
+        renderCard('status-warn', `
+          <strong>Recibo pronto para aprovação humana (expira em 5 min)</strong>
+          <div class="grid">
+            <div class="field"><span class="label">Valor</span><strong>${esc(r.amount_sol.toFixed(6))} SOL</strong></div>
+            <div class="field"><span class="label">Destinatário</span><span class="mono">${esc(r.to)}</span></div>
+            <div class="field"><span class="label">Taxa estimada</span>${esc(r.estimated_fee_sol.toFixed(6))} SOL</div>
+            <div class="field"><span class="label">Saldo após operação</span>${esc(r.balance_after_sol.toFixed(6))} SOL (antes: ${esc(r.balance_before_sol.toFixed(6))})</div>
+            <div class="field" style="grid-column:1/-1"><span class="label">Identificador único do recibo (SHA-256)</span><span class="mono">${esc(r.receipt_id)}</span></div>
+          </div>
+          <div class="row">
+            <button class="primary" onclick="approveReceipt('${esc(r.receipt_id)}')">Aprovar e Enviar (Devnet)</button>
+            <button class="danger" onclick="rejectReceipt('${esc(r.receipt_id)}')">Rejeitar</button>
+          </div>
+        `);
+      } else {
+        const msg = data.reason || data.error || 'Pedido recusado';
+        renderCard('status-err', `<strong>Bloqueado pelo Firewall (${esc(data.status)})</strong><p>${esc(msg)}</p>`);
+      }
+    }
+
+    async function approveReceipt(receiptId) {
+      renderCard('status-warn', '<strong>Validando aprovação e assinando na devnet...</strong>');
+      const res = await fetch('/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ receipt_id: receiptId, approved_by: 'web-demo' }),
+      });
+      const data = await res.json();
+      if (data.status === 'executed') {
+        renderCard('status-ok', `
+          <strong>Transação aprovada e enviada na Solana Devnet</strong>
+          <p class="mono">Assinatura: ${esc(data.signature)}</p>
+          <p><a href="${esc(data.explorer_url)}" target="_blank" rel="noopener">Abrir no Solana Explorer (Devnet)</a></p>
+        `);
+      } else if (data.status === 'approved') {
+        renderCard('status-ok', `<strong>Recibo aprovado (modo somente simulação — sem chave configurada)</strong><p class="mono">${esc(receiptId)}</p>`);
+      } else {
+        renderCard('status-err', `<strong>Aprovação recusada</strong><p>${esc(data.error || 'Erro desconhecido')}</p>`);
+      }
+    }
+
+    function rejectReceipt(receiptId) {
+      renderCard('status-err', `<strong>Rejeitado pelo humano</strong><p>Nenhuma assinatura foi feita para o recibo <span class="mono">${esc(receiptId)}</span>.</p>`);
+    }
+  </script>
+</body>
+</html>

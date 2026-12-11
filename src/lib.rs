@@ -15,7 +15,7 @@ use axum::{
     Json, Router,
     extract::{State, rejection::JsonRejection},
     http::StatusCode,
-    response::IntoResponse,
+    response::{Html, IntoResponse},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -88,10 +88,15 @@ pub enum ApproveResponse {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(index_page))
         .route("/health", get(health))
         .route("/intents", post(create_intent))
         .route("/approve", post(approve_receipt))
         .with_state(state)
+}
+
+async fn index_page() -> Html<&'static str> {
+    Html(include_str!("../static/index.html"))
 }
 
 async fn health() -> &'static str {
@@ -564,5 +569,18 @@ mod tests {
 
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(json["status"], "rejected");
+    }
+
+    #[tokio::test]
+    async fn index_serves_html_ui() {
+        let app = test_app();
+        let response = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).expect("valid request"))
+            .await
+            .expect("router should respond");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("Solana Intent Firewall"));
     }
 }
